@@ -1,0 +1,24 @@
+# Data, cache, model artifacts, and large generated outputs
+data/
+cache/
+docs/
+artifacts/
+submissions/*.csv
+submissions/*.txt
+*.parquet
+*.pt
+
+# Python & virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+
+# Jupyter & OS artifacts
+.ipynb_checkpoints/
+.DS_Store
+catboost_info/
