@@ -15,7 +15,7 @@ try:
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
-except ImportError:  # Python 3.14 env has GBDTs + pyarrow, conda base has torch MPS
+except ImportError:  # в основном окружении torch нет, тогда нейросетевые шаги просто не запустятся
     torch = None
     nn = None
     F = None
@@ -113,8 +113,11 @@ def _slate_cos_and_centroid(q_emb, t_emb, q_codes, t_codes, grp_codes, n_groups)
 
 
 def get_device():
+    """Считаем на GPU, если он есть, иначе на CPU."""
     if torch is None:
-        raise RuntimeError("PyTorch is required for neural models (run via /opt/miniconda3/bin/python).")
+        raise RuntimeError("для нейросетевых шагов нужен PyTorch, см. README про отдельное окружение")
+    if torch.cuda.is_available():
+        return torch.device("cuda")
     if torch.backends.mps.is_available():
         return torch.device("mps")
     return torch.device("cpu")
@@ -452,7 +455,8 @@ def _train_cross_one_split(train_df, eval_dfs, epochs=5, batch_searches=96, lr=3
     model.eval()
 
     def _predict(df):
-        # одинаковые тройки (query, title, category) считаем один раз — так быстрее на MPS
+        # одинаковые тройки (query, title, category) считаем один раз, иначе один и тот же текст
+        # прогоняется через модель по нескольку раз
         triples = pd.MultiIndex.from_arrays([
             df["query"].astype(str),
             df["title"].astype(str),
