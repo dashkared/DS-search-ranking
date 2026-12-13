@@ -1,4 +1,5 @@
-import os
+"""Общие вещи для всех ноутбуков: загрузка данных, метрика NDCG@10, фолды и обёртки над LightGBM."""
+
 import subprocess
 import sys
 from pathlib import Path
@@ -68,21 +69,21 @@ DEFAULT_LGBM_PARAMS = {
 
 
 def read_raw_csv(path, is_train=True):
-    int32_cols = (*INT32_COLS, "target") if is_train else INT32_COLS
-    num_cols = (*int32_cols, "price", *FLOAT32_COLS)
+    """Читаем исходный csv.gz с явными типами: так он занимает в разы меньше памяти."""
     dtypes = {c: "string" for c in STR_COLS}
-    for c in int32_cols:
+    for c in INT32_COLS:
         dtypes[c] = "int32"
-    dtypes["price"] = "int64"  # max price ~3e9 overflows int32
+    num_cols = [*INT32_COLS, "price", *FLOAT32_COLS]
+    if is_train:
+        dtypes["target"] = "int32"
+        num_cols = [*num_cols, "target"]
+    # цена бывает больше 3e9, в int32 не влезает
+    dtypes["price"] = "int64"
     for c in FLOAT32_COLS:
         dtypes[c] = "float32"
 
-    df = pd.read_csv(
-        path,
-        dtype=dtypes,
-        keep_default_na=False,
-        na_values={c: [""] for c in num_cols},
-    )
+    df = pd.read_csv(path, dtype=dtypes, keep_default_na=False, na_values={c: [""] for c in num_cols})
+    # в текстовых колонках пустые значения не нужны, оставляем пустые строки
     for c in STR_COLS:
         if df[c].isna().any():
             df[c] = df[c].fillna("")
@@ -90,73 +91,65 @@ def read_raw_csv(path, is_train=True):
 
 
 def load_data(force=False, cols_train=None, cols_test=None):
+    """Читаем train/test. Первый раз перекладываем csv.gz в parquet — дальше читается секунды."""
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     tr_pq = CACHE_DIR / "train.parquet"
     te_pq = CACHE_DIR / "test.parquet"
 
     if force or not tr_pq.exists():
-        print("Converting train.csv.gz -> cache/train.parquet ...")
-        tr = read_raw_csv(DATA_DIR / "train.csv.gz", is_train=True)
-        tr.to_parquet(tr_pq, index=False, compression="zstd")
+        print("Конвертируем train.csv.gz в cache/train.parquet ...")
+        read_raw_csv(DATA_DIR / "train.csv.gz", is_train=True).to_parquet(tr_pq, index=False, compression="zstd")
     if force or not te_pq.exists():
-        print("Converting test.csv.gz -> cache/test.parquet ...")
-        te = read_raw_csv(DATA_DIR / "test.csv.gz", is_train=False)
-        te.to_parquet(te_pq, index=False, compression="zstd")
+        print("Конвертируем test.csv.gz в cache/test.parquet ...")
+        read_raw_csv(DATA_DIR / "test.csv.gz", is_train=False).to_parquet(te_pq, index=False, compression="zstd")
 
     return pd.read_parquet(tr_pq, columns=cols_train), pd.read_parquet(te_pq, columns=cols_test)
 
 
 def ndcg_per_search(df, score_col="score", k=10):
+    """NDCG@10 по каждой выдаче, где было хотя бы одно действие.
+
+    Сортировка ровно как в сабмите: скор по убыванию, при равных скорах выше объявление
+    с меньшим item_id. Вклад считается как target / log2(позиция + 1), позиции с единицы.
+    """
     scores = pd.to_numeric(df[score_col], errors="coerce").to_numpy(dtype=np.float64)
     if not np.isfinite(scores).all():
-        raise ValueError(f"{score_col} contains NaN or inf")
+        raise ValueError(f"в колонке {score_col} есть NaN или бесконечность")
     targets = df["target"].to_numpy(dtype=np.float64)
     if (targets < 0).any():
-        raise ValueError("target cannot be negative")
+        raise ValueError("target не может быть отрицательным")
 
-    work = pd.DataFrame(
-        {"search_id": df["search_id"], "item_id": df["item_id"], "target": targets, score_col: scores}
-    )
+    work = pd.DataFrame({"search_id": df["search_id"], "item_id": df["item_id"], "target": targets, "score": scores})
     pos_mask = work.groupby("search_id", sort=False)["target"].transform("max").to_numpy() > 0
-    if not pos_mask.any():
-        return pd.DataFrame(columns=["search_id", "ndcg", "dcg", "idcg", "max_target", "n_contacts", "top_k_contacts"])
+    d = work[pos_mask]
+    empty = pd.DataFrame(columns=["search_id", "ndcg", "dcg", "idcg", "max_target", "n_contacts", "top_k_contacts"])
+    if len(d) == 0:
+        return empty
 
-    # Sort identically to pack_submission.py for exact lexicographic tie-breaking
-    ranked = work.loc[pos_mask].sort_values(["search_id", score_col, "item_id"], ascending=[True, False, True])
-    sids = ranked["search_id"].to_numpy()
-    n = len(ranked)
-    is_new = np.empty(n, dtype=bool)
-    is_new[0] = True
-    is_new[1:] = sids[1:] != sids[:-1]
+    # зачётный порядок
+    d = d.sort_values(["search_id", "score", "item_id"], ascending=[True, False, True], kind="mergesort")
+    pos = d.groupby("search_id", sort=False).cumcount().to_numpy() + 1
+    dcg_part = d["target"].to_numpy() / np.log2(pos + 1)
+    top = pos <= k
+    dcg = d.loc[top].assign(v=dcg_part[top]).groupby("search_id", sort=False)["v"].sum()
 
-    g_idx = np.cumsum(is_new) - 1
-    n_groups = int(g_idx[-1]) + 1
-    starts = np.flatnonzero(is_new)
-    pos = np.arange(n) - starts[g_idx]
-    discounts = 1.0 / np.log2(np.arange(1, k + 1, dtype=np.float64) + 1.0)
-    t_arr = ranked["target"].to_numpy(dtype=np.float64)
+    # идеальный порядок — просто по убыванию target
+    ideal_pos = d.groupby("search_id", sort=False)["target"].rank(ascending=False, method="first").to_numpy()
+    ideal_part = d["target"].to_numpy() / np.log2(ideal_pos + 1)
+    idcg = d.loc[ideal_pos <= k].assign(v=ideal_part[ideal_pos <= k]).groupby("search_id", sort=False)["v"].sum()
+    idcg = idcg.reindex(dcg.index)
 
-    top = pos < k
-    dcg = np.bincount(g_idx[top], weights=t_arr[top] * discounts[pos[top]], minlength=n_groups)
-
-    ideal_ord = np.lexsort((-t_arr, g_idx))
-    id_grp = g_idx[ideal_ord]
-    id_t = t_arr[ideal_ord]
-    id_pos = np.arange(n) - starts[id_grp]
-    id_top = id_pos < k
-    idcg = np.bincount(id_grp[id_top], weights=id_t[id_top] * discounts[id_pos[id_top]], minlength=n_groups)
-
-    out = pd.DataFrame(
-        {
-            "search_id": sids[starts],
-            "ndcg": np.divide(dcg, idcg, out=np.zeros_like(dcg), where=idcg > 0),
-            "dcg": dcg,
-            "idcg": idcg,
-            "max_target": np.maximum.reduceat(t_arr, starts).astype(np.int32),
-            "n_contacts": np.bincount(g_idx, weights=(t_arr == 3).astype(np.float64), minlength=n_groups).astype(np.int32),
-            "top_k_contacts": np.bincount(g_idx[top], weights=(t_arr[top] == 3).astype(np.float64), minlength=n_groups).astype(np.int32),
-        }
+    out = pd.DataFrame({"search_id": dcg.index})
+    out["ndcg"] = np.divide(dcg.to_numpy(), idcg.to_numpy(), out=np.zeros(len(dcg)), where=idcg.to_numpy() > 0)
+    out["dcg"] = dcg.to_numpy()
+    out["idcg"] = idcg.to_numpy()
+    out["max_target"] = d.groupby("search_id", sort=False)["target"].max().to_numpy().astype(np.int32)
+    out["n_contacts"] = d.loc[d["target"] == 3].groupby("search_id", sort=False).size().reindex(dcg.index, fill_value=0).to_numpy()
+    out["top_k_contacts"] = (
+        d.loc[top & (d["target"] == 3)].groupby("search_id", sort=False).size().reindex(dcg.index, fill_value=0).to_numpy()
     )
+
+    # для разбивки метрики по дням и по наличию истории
     meta_cols = [c for c in ("day", "user_history_present") if c in df.columns]
     if meta_cols:
         meta = df.loc[pos_mask, ["search_id", *meta_cols]].groupby("search_id", sort=False, as_index=False).first()
@@ -165,34 +158,39 @@ def ndcg_per_search(df, score_col="score", k=10):
 
 
 def ndcg_at_10(df, score_col="score"):
-    ps = ndcg_per_search(df, score_col=score_col, k=10)
-    return 0.0 if ps.empty else float(ps["ndcg"].mean())
+    per_search = ndcg_per_search(df, score_col=score_col, k=10)
+    return 0.0 if per_search.empty else float(per_search["ndcg"].mean())
 
 
 def eval_ranking(df, score_col="score"):
-    ps = ndcg_per_search(df, score_col=score_col, k=10)
-    if ps.empty:
+    """Кроме NDCG@10 отдаём ещё метрики по контактам и разбивку по дням — удобно смотреть прогресс."""
+    per_search = ndcg_per_search(df, score_col=score_col, k=10)
+    if per_search.empty:
         return {"ndcg@10": 0.0, "n_pos_searches": 0}
-    c3 = ps[ps["max_target"] == 3]
-    tot_c = int(ps["n_contacts"].sum())
-    res = {
-        "ndcg@10": float(ps["ndcg"].mean()),
-        "n_pos_searches": int(len(ps)),
-        "ndcg_contact": float(c3["ndcg"].mean()) if not c3.empty else None,
-        "top10_contact_recall": float(ps["top_k_contacts"].sum() / tot_c) if tot_c > 0 else None,
-    }
-    if "day" in ps.columns:
-        res["by_day"] = {int(d): float(g["ndcg"].mean()) for d, g in ps.groupby("day", sort=True)}
-    if "user_history_present" in ps.columns:
-        uh = ps["user_history_present"].astype("object").where(ps["user_history_present"].notna(), "missing")
+
+    res = {"ndcg@10": float(per_search["ndcg"].mean()), "n_pos_searches": int(len(per_search))}
+
+    with_contact = per_search[per_search["max_target"] == 3]
+    res["ndcg_contact"] = float(with_contact["ndcg"].mean()) if len(with_contact) else None
+
+    total_contacts = int(per_search["n_contacts"].sum())
+    res["top10_contact_recall"] = (
+        float(per_search["top_k_contacts"].sum() / total_contacts) if total_contacts > 0 else None
+    )
+
+    if "day" in per_search.columns:
+        res["by_day"] = {int(day): float(g["ndcg"].mean()) for day, g in per_search.groupby("day", sort=True)}
+    if "user_history_present" in per_search.columns:
+        uhp = per_search["user_history_present"].astype("object").where(per_search["user_history_present"].notna(), "missing")
         res["by_user_history"] = {
-            ("missing" if k == "missing" else str(int(float(k)))): float(g["ndcg"].mean())
-            for k, g in ps.groupby(uh, sort=True)
+            ("missing" if key == "missing" else str(int(float(key)))): float(g["ndcg"].mean())
+            for key, g in per_search.groupby(uhp, sort=True)
         }
     return res
 
 
 def make_folds(train, n_splits=5, seed=42, force=False, save_path=None):
+    """5 фолдов так, чтобы одна выдача целиком попадала в один фолд и классы были примерно поровну."""
     if save_path is not False:
         pq_path = Path(save_path) if save_path is not None else (CACHE_DIR / "folds.parquet")
         csv_path = pq_path.with_suffix(".csv")
@@ -202,6 +200,7 @@ def make_folds(train, n_splits=5, seed=42, force=False, save_path=None):
                 folds.to_csv(csv_path, index=False)
             return folds
 
+    # одна строка на выдачу
     agg = {"max_t": ("target", "max")}
     if "day" in train.columns:
         agg["day"] = ("day", "first")
@@ -209,11 +208,12 @@ def make_folds(train, n_splits=5, seed=42, force=False, save_path=None):
         agg["cat"] = ("category", "first")
     searches = train.groupby("search_id", sort=False, as_index=False).agg(**agg)
 
+    # стратифицируем по (день, макс. target, категория), но если таких групп мало — по более крупным
     strat = searches["max_t"].astype(str)
     if "day" in searches.columns and "cat" in searches.columns:
         fine = searches["day"].astype(str) + "_" + strat + "_" + searches["cat"].astype(str)
-        day_t = searches["day"].astype(str) + "_" + strat
-        strat = fine.where(fine.map(fine.value_counts()) >= n_splits, day_t)
+        coarse = searches["day"].astype(str) + "_" + strat
+        strat = fine.where(fine.map(fine.value_counts()) >= n_splits, coarse)
     elif "day" in searches.columns:
         strat = searches["day"].astype(str) + "_" + strat
     if (strat.value_counts() < n_splits).any():
@@ -221,11 +221,11 @@ def make_folds(train, n_splits=5, seed=42, force=False, save_path=None):
         if (strat.value_counts() < n_splits).any():
             strat = pd.Series("all", index=searches.index)
 
-    sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    splitter = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
     fold_ids = np.full(len(searches), -1, dtype=np.int32)
     dummy = np.zeros((len(searches), 1), dtype=np.int8)
-    for f, (_, va_pos) in enumerate(sgkf.split(dummy, strat.to_numpy(), groups=searches["search_id"].to_numpy())):
-        fold_ids[va_pos] = f
+    for fold, (_, val_idx) in enumerate(splitter.split(dummy, strat.to_numpy(), groups=searches["search_id"].to_numpy())):
+        fold_ids[val_idx] = fold
 
     folds = pd.DataFrame({"search_id": searches["search_id"].astype("string"), "fold": fold_ids})
     if save_path is not False:
@@ -236,11 +236,13 @@ def make_folds(train, n_splits=5, seed=42, force=False, save_path=None):
 
 
 def temporal_mask(train, train_days=(0, 1, 2), val_days=(4,)):
+    """Проверка на будущем: учимся на первых днях, проверяемся на последнем."""
     days = train["day"].to_numpy()
     return np.isin(days, train_days), np.isin(days, val_days)
 
 
 def _prep_lgbm_slice(df, feats, pos_only=True):
+    """LightGBM нужен список групп (размеры выдач), поэтому строки сортируем по search_id."""
     work = df
     if pos_only:
         work = work.loc[work.groupby("search_id", sort=False)["target"].transform("max").to_numpy() > 0]
@@ -252,6 +254,7 @@ def _prep_lgbm_slice(df, feats, pos_only=True):
 
 
 def fit_lgbm(df_tr, df_va, feats, params=None, cats=CAT_FEATURES, early_stop=100, pos_only=True):
+    """Обучаем LightGBM-ранкер с ранней остановкой на валидации."""
     import lightgbm as lgb
 
     cfg = {**DEFAULT_LGBM_PARAMS, **(params or {})}
@@ -269,6 +272,7 @@ def fit_lgbm(df_tr, df_va, feats, params=None, cats=CAT_FEATURES, early_stop=100
         "categorical_feature": use_cats if use_cats else "auto",
         "callbacks": [lgb.early_stopping(early_stop, first_metric_only=True, verbose=False)],
     }
+    # в новых версиях LightGBM eval_set для sklearn-обёртки заменили на eval_X/eval_y
     if tuple(int(x) for x in lgb.__version__.split(".")[:2]) >= (4, 7):
         fit_kw["eval_X"] = X_va
         fit_kw["eval_y"] = y_va
@@ -279,76 +283,107 @@ def fit_lgbm(df_tr, df_va, feats, params=None, cats=CAT_FEATURES, early_stop=100
 
 
 def run_lgbm_cv(train, folds, feats, test=None, params=None, cats=CAT_FEATURES, verbose=True):
+    """Кросс-валидация по готовым фолдам: возвращаем OOF, усреднённый прогноз на тест и метрики."""
     fold_map = pd.Series(folds["fold"].to_numpy(), index=folds["search_id"])
     row_folds = train["search_id"].map(fold_map).to_numpy(dtype=np.int32)
-    n_folds = int(folds["fold"].nunique())
+
     oof = np.full(len(train), np.nan, dtype=np.float64)
     test_preds = np.zeros(len(test), dtype=np.float64) if test is not None else None
     fold_scores, gains = [], []
 
-    for f in range(n_folds):
-        va_mask = row_folds == f
+    for fold in range(int(folds["fold"].nunique())):
+        va_mask = row_folds == fold
         df_tr, df_va = train.loc[~va_mask], train.loc[va_mask]
         model = fit_lgbm(df_tr, df_va, feats, params=params, cats=cats)
+
         preds = model.predict(df_va[list(feats)], num_iteration=model.best_iteration_)
         oof[va_mask] = preds
-        f_score = ndcg_at_10(df_va[["search_id", "item_id", "target"]].assign(score=preds))
-        fold_scores.append({"fold": f, "ndcg@10": f_score, "best_iter": int(model.best_iteration_)})
+        score = ndcg_at_10(df_va[["search_id", "item_id", "target"]].assign(score=preds))
+        fold_scores.append({"fold": fold, "ndcg@10": score, "best_iter": int(model.best_iteration_)})
         gains.append(model.booster_.feature_importance("gain"))
         if verbose:
-            print(f"  Fold {f}: NDCG@10 = {f_score:.6f} (iter={model.best_iteration_})")
+            print(f"  Фолд {fold}: NDCG@10 = {score:.6f} (итераций {model.best_iteration_})")
         if test is not None:
-            test_preds += model.predict(test[list(feats)], num_iteration=model.best_iteration_) / n_folds
+            test_preds += model.predict(test[list(feats)], num_iteration=model.best_iteration_) / int(folds["fold"].nunique())
 
     eval_cols = [c for c in ("search_id", "item_id", "target", "day", "user_history_present") if c in train.columns]
     metrics = eval_ranking(train[eval_cols].assign(score=oof))
-    imp = pd.DataFrame({"feature": list(feats), "mean_gain": np.mean(gains, axis=0)}).sort_values("mean_gain", ascending=False)
-    return {"oof": oof, "test": test_preds, "metrics": metrics, "folds": fold_scores, "importance": imp.reset_index(drop=True)}
+    importance = (
+        pd.DataFrame({"feature": list(feats), "mean_gain": np.mean(gains, axis=0)})
+        .sort_values("mean_gain", ascending=False)
+        .reset_index(drop=True)
+    )
+    return {"oof": oof, "test": test_preds, "metrics": metrics, "folds": fold_scores, "importance": importance}
 
 
 def validate_submission(sub, candidates):
-    preds = sub.copy() if isinstance(sub, pd.DataFrame) else pd.read_csv(
-        sub, dtype={"search_id": "string", "item_id": "string"}, keep_default_na=False, float_precision="round_trip"
+    """Проверяем, что сабмит совпадает по ключам с sample_submission и скоры конечные."""
+    preds = (
+        sub.copy()
+        if isinstance(sub, pd.DataFrame)
+        else pd.read_csv(sub, dtype={"search_id": "string", "item_id": "string"}, keep_default_na=False, float_precision="round_trip")
     )
-    keys = candidates[["search_id", "item_id"]].copy() if isinstance(candidates, pd.DataFrame) else pd.read_csv(
-        candidates, usecols=["search_id", "item_id"], dtype={"search_id": "string", "item_id": "string"}, keep_default_na=False
+    keys = (
+        candidates[["search_id", "item_id"]].copy()
+        if isinstance(candidates, pd.DataFrame)
+        else pd.read_csv(candidates, usecols=["search_id", "item_id"], dtype={"search_id": "string", "item_id": "string"}, keep_default_na=False)
     )
-    if list(preds.columns).count("score") != 1 or set(preds.columns) != {"search_id", "item_id", "score"} or len(preds.columns) != 3:
-        raise ValueError("Expected exactly 3 columns: search_id, item_id, score")
+
+    if list(preds.columns) != ["search_id", "item_id", "score"]:
+        raise ValueError("ожидаются ровно три колонки: search_id, item_id, score")
+
     for frame in (keys, preds):
         if frame.empty or frame[["search_id", "item_id"]].isna().any().any() or frame[["search_id", "item_id"]].eq("").any().any():
-            raise ValueError("Empty or missing search_id/item_id")
+            raise ValueError("пустые или отсутствующие search_id/item_id")
         if frame.duplicated(["search_id", "item_id"]).any():
-            raise ValueError("Duplicate (search_id, item_id) pairs")
-    num = pd.to_numeric(preds["score"], errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan)
-    if not np.isfinite(num).all():
-        raise ValueError("Scores must be finite numbers")
+            raise ValueError("есть повторяющиеся пары (search_id, item_id)")
+
+    scores = pd.to_numeric(preds["score"], errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan)
+    if not np.isfinite(scores).all():
+        raise ValueError("скоры должны быть конечными числами")
     if len(preds) != len(keys):
-        raise ValueError("Submission row count differs from candidates")
-    merged = keys.merge(preds[["search_id", "item_id"]].assign(score=num), on=["search_id", "item_id"], how="left", sort=False, validate="one_to_one")
+        raise ValueError("число строк в сабмите не совпадает с числом кандидатов")
+
+    merged = keys.merge(
+        preds[["search_id", "item_id"]].assign(score=scores),
+        on=["search_id", "item_id"],
+        how="left",
+        sort=False,
+        validate="one_to_one",
+    )
     if merged["score"].isna().any():
-        raise ValueError("Submission keys do not match candidates")
+        raise ValueError("ключи сабмита не совпадают с кандидатами")
     return merged
 
 
 def save_and_pack_submission(test_keys, scores, csv_path, txt_path=None, candidates_path=None):
+    """Сохраняем csv и сразу упаковываем его в текст для Stepik через pack_submission.py."""
     csv_path = Path(csv_path)
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     sub_df = pd.DataFrame(
-        {"search_id": test_keys["search_id"].astype("string"), "item_id": test_keys["item_id"].astype("string"), "score": np.asarray(scores, dtype=np.float64)}
+        {
+            "search_id": test_keys["search_id"].astype("string"),
+            "item_id": test_keys["item_id"].astype("string"),
+            "score": np.asarray(scores, dtype=np.float64),
+        }
     )
     aligned = validate_submission(sub_df, test_keys)
     aligned.to_csv(csv_path, index=False)
     info = {"csv_path": str(csv_path), "n_rows": len(aligned)}
+
     if txt_path is not None:
         txt_path = Path(txt_path)
         txt_path.parent.mkdir(parents=True, exist_ok=True)
         if txt_path.exists():
             txt_path.unlink()
-        cand = Path(candidates_path) if candidates_path is not None else (DATA_DIR / "test.csv.gz")
-        proc = subprocess.run([sys.executable, str(PACK_SCRIPT), str(csv_path), "--candidates", str(cand), "--output", str(txt_path)], capture_output=True, text=True)
+        candidates = Path(candidates_path) if candidates_path is not None else (DATA_DIR / "test.csv.gz")
+        proc = subprocess.run(
+            [sys.executable, str(PACK_SCRIPT), str(csv_path), "--candidates", str(candidates), "--output", str(txt_path)],
+            capture_output=True,
+            text=True,
+        )
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr or proc.stdout)
         lines = txt_path.read_text(encoding="ascii").strip().splitlines()
-        info.update({"txt_path": str(txt_path), "txt_bytes": txt_path.stat().st_size, "fingerprint": lines[1], "stdout": proc.stdout.strip()})
+        info.update({"txt_path": str(txt_path), "txt_bytes": txt_path.stat().st_size, "fingerprint": lines[1]})
     return info
